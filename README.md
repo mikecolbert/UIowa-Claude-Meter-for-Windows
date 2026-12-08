@@ -103,7 +103,7 @@ This saves the .exe's current location, so do step 2 first. If you move the .exe
 | Message | Fix |
 |---|---|
 | *Claude Code isn't signed in on this PC* | Install Claude Code and run `claude` to sign in (step 1). |
-| *Claude Code sign-in has expired* / *Sign-in rejected* | Run any `claude` command, for example `claude` and then `/exit`. Claude Code refreshes its sign-in when you use it; the meter only reads it. |
+| *Couldn't renew the Claude Code sign-in automatically* / *Sign-in rejected* | The meter renews Claude Code's 8-hour sign-in by itself, but that only works while your Claude Code login is still valid (about 4 weeks). Run `claude` in a terminal and sign in again if asked. |
 | *Usage endpoint returned HTTP …* | Anthropic may have changed the endpoint. Check for an updated version. |
 | `claude` is "not recognized" | Claude Code's folder isn't on your PATH. See step 1, then open a new terminal. |
 | The window is off-screen | Right-click the tray icon and choose **Reset position**. |
@@ -117,7 +117,7 @@ This saves the .exe's current location, so do step 2 first. If you move the .exe
 | Start-at-login entry | Registry: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ClaudeMeter` |
 | Sign-in it reads (owned by Claude Code) | `%USERPROFILE%\.claude\.credentials.json` |
 
-The meter never stores, changes, or sends your sign-in anywhere except to `api.anthropic.com`, to request your usage.
+The meter never stores, changes, or sends your sign-in anywhere except to `api.anthropic.com`, to request your usage. When the sign-in has expired, the meter doesn't renew it itself: it runs Claude Code (`claude -p "/usage"`) in the background, and Claude Code renews it.
 
 ## Uninstall
 

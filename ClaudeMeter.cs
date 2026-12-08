@@ -7,7 +7,8 @@
 // Data source: the usage endpoint Claude Code itself uses for /usage:
 //   GET https://api.anthropic.com/api/oauth/usage   -> five_hour / seven_day / ... utilization + resets_at
 // Authenticated with the sign-in Claude Code stores in %USERPROFILE%\.claude\.credentials.json.
-// The meter only READS that file; Claude Code keeps the token fresh whenever you use it.
+// The meter only READS that file. The token lasts ~8 hours; when it expires the meter runs
+// `claude -p "/usage"` hidden, which makes Claude Code renew it without calling the model.
 // The endpoint is undocumented and may change.
 //
 // Settings (window position, hidden state) live in %APPDATA%\ClaudeMeter\config.txt.
@@ -93,9 +94,11 @@ namespace ClaudeMeter
         }
 
         // Returns the access token, or throws with a message the user can act on.
-        public static string ReadToken(out string plan)
+        // expired is true when the token has expired or will within 2 minutes.
+        public static string ReadToken(out string plan, out bool expired)
         {
             plan = null;
+            expired = false;
             string path = CredentialsPath;
             if (!File.Exists(path))
                 throw new Exception("Claude Code isn't signed in on this PC. Install it, run 'claude', and sign in with your work account.");
@@ -110,10 +113,54 @@ namespace ClaudeMeter
             if (o.ContainsKey("expiresAt") && o["expiresAt"] != null)
             {
                 long ms = Convert.ToInt64(o["expiresAt"]);
-                if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > ms)
-                    throw new Exception("Claude Code sign-in has expired. Run any 'claude' command to refresh it.");
+                expired = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > ms - 2 * 60 * 1000;
             }
             return Convert.ToString(o["accessToken"]);
+        }
+
+        static DateTime lastRenewAttempt = DateTime.MinValue;
+
+        static string FindClaude()
+        {
+            string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                @".local\bin\claude.exe");
+            if (File.Exists(local)) return local;
+            string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string d in path.Split(';'))
+            {
+                try
+                {
+                    string p = Path.Combine(d.Trim(), "claude.exe");
+                    if (d.Trim().Length > 0 && File.Exists(p)) return p;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        // Claude Code's access token lasts about 8 hours and is only renewed when Claude Code runs.
+        // `claude -p /usage` renews it and prints usage without calling the model, so it costs no usage.
+        // Runs hidden, at most once every 5 minutes. Throws with a message the user can act on.
+        public static void RenewSignIn()
+        {
+            if ((DateTime.UtcNow - lastRenewAttempt).TotalMinutes < 5)
+                throw new Exception("Couldn't renew the Claude Code sign-in automatically. Run 'claude' in a terminal; if asked, sign in again.");
+            lastRenewAttempt = DateTime.UtcNow;
+            string exe = FindClaude();
+            if (exe == null)
+                throw new Exception("Claude Code sign-in expired and claude.exe wasn't found to renew it. Run 'claude' in a terminal.");
+            System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo(exe, "-p \"/usage\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WorkingDirectory = Path.GetTempPath();
+            using (System.Diagnostics.Process proc = System.Diagnostics.Process.Start(psi))
+            {
+                if (!proc.WaitForExit(90 * 1000))
+                {
+                    try { proc.Kill(); } catch { }
+                    throw new Exception("Renewing the Claude Code sign-in timed out. Run 'claude' in a terminal.");
+                }
+            }
         }
 
         static string Fetch(string url, string token)
@@ -137,7 +184,7 @@ namespace ClaudeMeter
                 if (r != null)
                 {
                     int code = (int)r.StatusCode;
-                    if (code == 401) throw new Exception("Sign-in rejected. Run any 'claude' command to refresh it.");
+                    if (code == 401) throw new UnauthorizedAccessException("Sign-in rejected. Run 'claude' in a terminal; if asked, sign in again.");
                     if (code == 429) throw new Exception("Usage endpoint is rate limiting; will retry.");
                     throw new Exception("Usage endpoint returned HTTP " + code + ".");
                 }
@@ -154,6 +201,7 @@ namespace ClaudeMeter
                 case "seven_day_opus": return "Weekly \u00B7 Opus";
                 case "seven_day_sonnet": return "Weekly \u00B7 Sonnet";
                 case "seven_day_fable": return "Weekly \u00B7 Fable";
+                case "seven_day_oauth_apps": return "Weekly \u00B7 OAuth apps";
             }
             string s = k.Replace("seven_day_", "Weekly \u00B7 ").Replace('_', ' ');
             return s.Length > 0 ? char.ToUpper(s[0]) + s.Substring(1) : k;
@@ -333,6 +381,10 @@ namespace ClaudeMeter
             Height = h;
             // When docked in the default corner, grow upward so it stays above the taskbar.
             if (Config.Get("pos") == null) Top = bottom - h;
+            // Never let the window extend past the bottom of its screen (e.g. a saved position
+            // near the taskbar, then a new limit row makes it taller).
+            Rectangle wa = Screen.FromRectangle(Bounds).WorkingArea;
+            if (Bottom > wa.Bottom) Top = Math.Max(wa.Top, wa.Bottom - h);
         }
 
         bool IsStartupEnabled()
@@ -361,6 +413,13 @@ namespace ClaudeMeter
             Invalidate();
         }
 
+        // Safe to call from the background thread.
+        void ShowStatus(string s)
+        {
+            try { BeginInvoke((MethodInvoker)delegate { status = s; Invalidate(); }); }
+            catch (InvalidOperationException) { }
+        }
+
         void RefreshUsage()
         {
             if (busy) return;
@@ -374,8 +433,28 @@ namespace ClaudeMeter
                 string p = null;
                 try
                 {
-                    string token = Api.ReadToken(out p);
-                    result = Api.GetUsage(token);
+                    bool expired;
+                    string token = Api.ReadToken(out p, out expired);
+                    if (expired)
+                    {
+                        ShowStatus("renewing sign-in…");
+                        Api.RenewSignIn();
+                        token = Api.ReadToken(out p, out expired);
+                        if (expired)
+                            throw new Exception("Couldn't renew the Claude Code sign-in automatically. Run 'claude' in a terminal; if asked, sign in again.");
+                    }
+                    try
+                    {
+                        result = Api.GetUsage(token);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // Token revoked or replaced early: renew once and retry.
+                        ShowStatus("renewing sign-in…");
+                        Api.RenewSignIn();
+                        token = Api.ReadToken(out p, out expired);
+                        result = Api.GetUsage(token);
+                    }
                     if (result.Count == 0) throw new Exception("No usage limits were reported for this account.");
                 }
                 catch (Exception ex) { err = ex.Message; }
